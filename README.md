@@ -483,7 +483,7 @@ it in. Whoever runs it sees your IP address and which Arke version you check for
 nothing else goes through it. When it fails, Arke asks GitHub directly and says so under the
 setting. Arke installs only downloads signed with its own key, so a mirror or proxy can't slip in
 a changed or older version.
-
+Commit changes... -> Commit changes
 ## License
 
 [AGPL-3.0](LICENSE). Third-party notices are in [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md), and
