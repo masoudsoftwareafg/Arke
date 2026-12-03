@@ -8,7 +8,7 @@
 //! stuck device doesn't hang the caller.
 
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::{Duration, SystemTime};
 
 use arke_core::wide;
@@ -16,16 +16,17 @@ use windows::Win32::Devices::PortableDevices::{
     E_WPD_DEVICE_NOT_OPEN, IPortableDevice, IPortableDeviceContent, IPortableDeviceKeyCollection,
     IPortableDeviceManager, IPortableDeviceProperties, IPortableDeviceValues, PortableDeviceFTM,
     PortableDeviceKeyCollection, PortableDeviceManager, PortableDeviceValues, WPD_CLIENT_NAME,
-    WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_DEVICE_OBJECT_ID,
-    WPD_FUNCTIONAL_CATEGORY_STORAGE, WPD_FUNCTIONAL_OBJECT_CATEGORY, WPD_OBJECT_CONTENT_TYPE,
-    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE,
-    WPD_RESOURCE_DEFAULT,
+    WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT,
+    WPD_CONTENT_TYPE_GENERIC_FILE, WPD_DEVICE_OBJECT_ID, WPD_FUNCTIONAL_CATEGORY_STORAGE,
+    WPD_FUNCTIONAL_OBJECT_CATEGORY, WPD_OBJECT_CONTENT_TYPE, WPD_OBJECT_DATE_MODIFIED,
+    WPD_OBJECT_FORMAT, WPD_OBJECT_FORMAT_UNSPECIFIED, WPD_OBJECT_NAME,
+    WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_PARENT_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
 };
 use windows::Win32::Foundation::{E_ACCESSDENIED, FILETIME, PROPERTYKEY, SYSTEMTIME};
 use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    IStream, STGM_READ,
+    IStream, STGC_DEFAULT, STGM_READ,
 };
 use windows::Win32::System::Variant::VT_DATE;
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
@@ -191,6 +192,73 @@ impl Portable for Wpd {
                 Err(flume::RecvTimeoutError::Timeout) => return Err(RemoteError::Timeout),
             }
         }
+    }
+
+    fn write(
+        &self,
+        device: &str,
+        path: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        let (chunk_tx, chunk_rx) = flume::bounded::<RemoteResult<Vec<u8>>>(4);
+        let (done_tx, done_rx) = flume::bounded::<RemoteResult<()>>(1);
+        let (device, path) = (device.to_owned(), path.to_owned());
+        let sent = self.jobs.send(Box::new(move |state| {
+            let res = state.on(&device, |open| {
+                open.write(&path, len, &mut || {
+                    chunk_rx
+                        .recv_timeout(CHUNK_TIMEOUT)
+                        .unwrap_or(Err(RemoteError::Timeout))
+                })
+            });
+            let _ = done_tx.send(res);
+        }));
+        if sent.is_err() {
+            return Err(RemoteError::DeviceGone);
+        }
+
+        let mut buf = vec![0u8; 256 * 1024];
+        loop {
+            if sink.cancelled() {
+                let _ = chunk_tx.send(Err(RemoteError::Cancelled));
+                return Err(RemoteError::Cancelled);
+            }
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(err) => {
+                    let _ = chunk_tx.send(Err(RemoteError::Cancelled));
+                    return Err(RemoteError::Local(err));
+                }
+            };
+            if n == 0 {
+                if chunk_tx.send_timeout(Ok(Vec::new()), CHUNK_TIMEOUT).is_err() {
+                    return done_rx
+                        .recv_timeout(STEP_TIMEOUT)
+                        .unwrap_or(Err(RemoteError::Timeout));
+                }
+                break;
+            }
+            if chunk_tx
+                .send_timeout(Ok(buf[..n].to_vec()), CHUNK_TIMEOUT)
+                .is_err()
+            {
+                return done_rx
+                    .recv_timeout(STEP_TIMEOUT)
+                    .unwrap_or(Err(RemoteError::Timeout));
+            }
+            sink.add_bytes(n as u64);
+        }
+
+        done_rx
+            .recv_timeout(STEP_TIMEOUT)
+            .unwrap_or(Err(RemoteError::Timeout))
+    }
+
+    fn mkdir(&self, device: &str, path: &str) -> RemoteResult<()> {
+        let (device, path) = (device.to_owned(), path.to_owned());
+        self.run(move |state| state.on(&device, |open| open.mkdir(&path)))
     }
 }
 
@@ -536,6 +604,135 @@ impl Open {
                 return Err(RemoteError::Cancelled);
             }
         }
+        Ok(())
+    }
+
+    fn write(
+        &mut self,
+        path: &str,
+        len: u64,
+        next_chunk: &mut dyn FnMut() -> RemoteResult<Vec<u8>>,
+    ) -> RemoteResult<()> {
+        let names = segments(path);
+        let Some((name, parent)) = names.split_last() else {
+            return Err(RemoteError::Denied);
+        };
+        if parent.is_empty() {
+            return Err(RemoteError::Denied);
+        }
+        let parent_path = format!("/{}", parent.join("/"));
+        let parent_id = self.resolve(&parent_path)?;
+        let parent_w = wide(&parent_id);
+        let name_w = wide(name);
+
+        // SAFETY: plain COM activation on the WPD thread.
+        let values: IPortableDeviceValues =
+            unsafe { CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER) }
+                .map_err(wpd_error)?;
+        let mut optimal = 0u32;
+        let mut stream: Option<IStream> = None;
+        // SAFETY: a COM call on the WPD thread; wide strings outlive the call.
+        unsafe { values.SetStringValue(&WPD_OBJECT_PARENT_ID, PCWSTR(parent_w.as_ptr())) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread; wide strings outlive the call.
+        unsafe { values.SetStringValue(&WPD_OBJECT_NAME, PCWSTR(name_w.as_ptr())) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread; wide strings outlive the call.
+        unsafe { values.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, PCWSTR(name_w.as_ptr())) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread.
+        unsafe { values.SetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE, len) }.map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread.
+        unsafe { values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_GENERIC_FILE) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread.
+        unsafe { values.SetGuidValue(&WPD_OBJECT_FORMAT, &WPD_OBJECT_FORMAT_UNSPECIFIED) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread; out pointers are valid.
+        unsafe {
+            self.content.CreateObjectWithPropertiesAndData(
+                &values,
+                &raw mut stream,
+                &raw mut optimal,
+                std::ptr::null_mut(),
+            )
+        }
+        .map_err(wpd_error)?;
+
+        let stream = stream.ok_or_else(|| RemoteError::Server("WPD returned no stream".into()))?;
+        loop {
+            let chunk = next_chunk()?;
+            if chunk.is_empty() {
+                break;
+            }
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                let slice = &chunk[offset..];
+                let to_write = u32::try_from(slice.len()).unwrap_or(u32::MAX);
+                let mut written = 0u32;
+                // SAFETY: a COM call on the WPD thread from a buffer of to_write bytes.
+                unsafe {
+                    stream.Write(
+                        slice.as_ptr().cast(),
+                        to_write,
+                        Some(&raw mut written),
+                    )
+                }
+                .ok()
+                .map_err(wpd_error)?;
+                if written == 0 {
+                    return Err(RemoteError::Server("WPD short write".into()));
+                }
+                offset += written as usize;
+            }
+        }
+
+        // SAFETY: a COM call on the WPD thread.
+        unsafe { stream.Commit(STGC_DEFAULT) }.map_err(wpd_error)?;
+        self.ids.remove(path);
+        let _ = self.children(&parent_id, &parent_path);
+        Ok(())
+    }
+
+    fn mkdir(&mut self, path: &str) -> RemoteResult<()> {
+        let names = segments(path);
+        let Some((name, parent)) = names.split_last() else {
+            return Err(RemoteError::Denied);
+        };
+        if parent.is_empty() {
+            return Err(RemoteError::Denied);
+        }
+        let parent_path = format!("/{}", parent.join("/"));
+        let parent_id = self.resolve(&parent_path)?;
+        if self
+            .children(&parent_id, &parent_path)?
+            .iter()
+            .any(|o| o.object.name == *name)
+        {
+            return Err(RemoteError::Exists);
+        }
+        let parent_w = wide(&parent_id);
+        let name_w = wide(name);
+        // SAFETY: plain COM activation on the WPD thread.
+        let values: IPortableDeviceValues =
+            unsafe { CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER) }
+                .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread; wide strings outlive the call.
+        unsafe { values.SetStringValue(&WPD_OBJECT_PARENT_ID, PCWSTR(parent_w.as_ptr())) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread; wide strings outlive the call.
+        unsafe { values.SetStringValue(&WPD_OBJECT_NAME, PCWSTR(name_w.as_ptr())) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread; wide strings outlive the call.
+        unsafe { values.SetStringValue(&WPD_OBJECT_ORIGINAL_FILE_NAME, PCWSTR(name_w.as_ptr())) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread.
+        unsafe { values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &WPD_CONTENT_TYPE_FOLDER) }
+            .map_err(wpd_error)?;
+        // SAFETY: a COM call on the WPD thread.
+        unsafe { self.content.CreateObjectWithPropertiesOnly(&values, std::ptr::null_mut()) }
+            .map_err(wpd_error)?;
+        let _ = self.children(&parent_id, &parent_path);
         Ok(())
     }
 }

@@ -79,7 +79,7 @@ pub trait Portable: Send + Sync {
         max: u64,
         sink: &dyn TransferSink,
     ) -> RemoteResult<u64>;
-    /// Writes len bytes from eader to path, reporting to sink.
+    /// Writes `len` bytes from `reader` to `path`, reporting to `sink`.
     fn write(
         &self,
         _device: &str,
@@ -90,7 +90,7 @@ pub trait Portable: Send + Sync {
     ) -> RemoteResult<()> {
         Err(RemoteError::ReadOnly)
     }
-    /// Creates a folder at path.
+    /// Creates a folder at `path`.
     fn mkdir(&self, _device: &str, _path: &str) -> RemoteResult<()> {
         Err(RemoteError::ReadOnly)
     }
