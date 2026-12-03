@@ -14,7 +14,7 @@
 //! ([`RemoteError::Locked`]), and an Android phone shares its files only in "File transfer" mode.
 //! An iPhone shows its photos (DCIM) only, read-only.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::SystemTime;
 
 use arke_core::{Entry, EntryKind};
@@ -79,6 +79,21 @@ pub trait Portable: Send + Sync {
         max: u64,
         sink: &dyn TransferSink,
     ) -> RemoteResult<u64>;
+    /// Writes len bytes from eader to path, reporting to sink.
+    fn write(
+        &self,
+        _device: &str,
+        _path: &str,
+        _reader: &mut dyn Read,
+        _len: u64,
+        _sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
+    /// Creates a folder at path.
+    fn mkdir(&self, _device: &str, _path: &str) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
 }
 
 /// No devices (other platforms; tests that don't need any).
